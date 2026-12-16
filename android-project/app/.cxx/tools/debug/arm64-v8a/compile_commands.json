@@ -1,0 +1,7 @@
+[
+{
+  "directory": "C:/Users/User/Desktop/Desktop/APPs/Proxy-Server/android-project/app/.cxx/Debug/4o4s513y/arm64-v8a",
+  "command": "C:\\Users\\User\\AppData\\Local\\Android\\Sdk\\ndk\\27.2.12479018\\toolchains\\llvm\\prebuilt\\windows-x86_64\\bin\\clang.exe --target=aarch64-none-linux-android26 --sysroot=C:/Users/User/AppData/Local/Android/Sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/windows-x86_64/sysroot -Dturbovpn_native_EXPORTS -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security  -fno-limit-debug-info  -fPIC -o CMakeFiles\\turbovpn_native.dir\\native_tunnel_jni.c.o -c C:\\Users\\User\\Desktop\\Desktop\\APPs\\Proxy-Server\\android-project\\app\\src\\main\\cpp\\native_tunnel_jni.c",
+  "file": "C:\\Users\\User\\Desktop\\Desktop\\APPs\\Proxy-Server\\android-project\\app\\src\\main\\cpp\\native_tunnel_jni.c"
+}
+]

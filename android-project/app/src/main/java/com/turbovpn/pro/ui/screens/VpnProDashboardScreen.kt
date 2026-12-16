@@ -32,9 +32,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.AltRoute
 import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.AltRoute
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -100,7 +100,7 @@ private enum class BottomTab(val label: String, val icon: ImageVector) {
     HOME("Home", Icons.Outlined.Home),
     SERVERS("Servers", Icons.Outlined.Dns),
     MAP("Map", Icons.Outlined.LocationOn),
-    SPLIT("Split Tunnel", Icons.Outlined.AltRoute),
+    SPLIT("Split Tunnel", Icons.AutoMirrored.Outlined.AltRoute),
     SETTINGS("Settings", Icons.Outlined.Settings)
 }
 
@@ -622,7 +622,7 @@ private fun HomeDashboardTab(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
-                        imageVector = Icons.Outlined.AltRoute,
+                        imageVector = Icons.AutoMirrored.Outlined.AltRoute,
                         contentDescription = null,
                         tint = TurboColors.CyanGlow,
                         modifier = Modifier.size(18.dp)

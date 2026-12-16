@@ -5,7 +5,7 @@ export type VpnConnectionState =
   | 'CONNECTED'
   | 'KILL_SWITCH_LOCKED';
 
-export type VpnProtocolType = 'WireGuard®' | 'OpenVPN';
+export type VpnProtocolType = 'WireGuard®';
 
 export type VpnTabId = 'home' | 'servers' | 'map' | 'split' | 'settings';
 

@@ -51,7 +51,6 @@ import java.util.concurrent.Executors;
 /**
  * Production Android VpnService supporting:
  * - Official WireGuard GoBackend ChaCha20-Poly1305 encrypted tunnel
- * - OpenVPN fallback handshake mode
  * - System-level Kill Switch (setBlocking(true) + Always-On + blackhole TUN hold)
  * - Zero-leak Instant Server Switching
  * - Per-App Split Tunneling via addDisallowedApplication
@@ -239,11 +238,12 @@ public class TurboVpnService extends VpnService {
                 activeServerLabel = serverLabel;
                 activeProtocol = protocol;
 
-                if ("OpenVPN".equalsIgnoreCase(protocol)) {
-                    establishOpenVpnFallbackTunnel(endpointIp, port, dns);
-                } else {
-                    establishWireGuardTunnel(endpointIp, port, publicKey, clientAddress, allowedIPs, dns);
+                if (!"WireGuard".equalsIgnoreCase(protocol) && !"WIREGUARD".equalsIgnoreCase(protocol)) {
+                    throw new UnsupportedOperationException(
+                            "Unsupported protocol: " + protocol + ". Only WireGuard is supported."
+                    );
                 }
+                establishWireGuardTunnel(endpointIp, port, publicKey, clientAddress, allowedIPs, dns);
 
                 releaseBlackholeLockdown();
 
@@ -311,32 +311,6 @@ public class TurboVpnService extends VpnService {
         // If already UP, GoBackend.setState seamlessly reconfigures the interface
         goBackend.setState(activeTunnel, Tunnel.State.UP, wgConfig);
         Log.i(TAG, "WireGuard ChaCha20-Poly1305 tunnel UP -> " + endpointIp + ":" + port);
-    }
-
-    /**
-     * Fallback engine when WireGuard UDP is blocked by restrictive DPI firewalls.
-     * Configures a blocking VpnService TUN descriptor and binds TCP/OpenVPN session control.
-     */
-    private void establishOpenVpnFallbackTunnel(String endpointIp, int port, String dnsServer) throws Exception {
-        VpnService.Builder builder = createHardenedVpnBuilder("VPN PRO OpenVPN Fallback", dnsServer);
-        ParcelFileDescriptor tunFd = builder.establish();
-        if (tunFd == null) {
-            throw new IllegalStateException("VpnService.Builder.establish() returned null; permission revoked");
-        }
-        // Verify real TCP handshake reachability to fallback OpenVPN port 443/1194
-        int rtt = packetEngine.measureTcpHandshakeLatencyMs(endpointIp, port == 51820 ? 443 : port, 2500, this);
-        if (rtt < 0) {
-            tunFd.close();
-            throw new IOException("OpenVPN fallback endpoint unreachable: " + endpointIp);
-        }
-        synchronized (this) {
-            if (blackholeTunFd != null) {
-                blackholeTunFd.close();
-            }
-            blackholeTunFd = tunFd;
-        }
-        packetEngine.startBlackholeDrain(tunFd);
-        Log.i(TAG, "OpenVPN fallback TUN active via " + endpointIp + " RTT=" + rtt + "ms");
     }
 
     /**

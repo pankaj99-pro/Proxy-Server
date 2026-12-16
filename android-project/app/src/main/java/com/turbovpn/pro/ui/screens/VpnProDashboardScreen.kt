@@ -1162,13 +1162,22 @@ private fun SettingsTab(
                             .background(if (selected) Color(0xFF173142) else Color.Transparent)
                             .clickable { onSelectProtocol(protocol) }
                             .padding(10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(text = protocol.displayName, color = TurboColors.TextPrimary)
+                        Column {
+                            Text(text = protocol.displayName, color = TurboColors.TextPrimary, fontWeight = FontWeight.Medium)
+                            Text(
+                                text = "ChaCha20-Poly1305 · GoBackend (Supported)",
+                                color = TurboColors.TextSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
                         Text(
-                            text = if (selected) "Selected" else "Available",
-                            color = if (selected) TurboColors.EmeraldActive else TurboColors.TextMuted,
-                            fontSize = 12.sp
+                            text = if (selected) "Active" else "Supported",
+                            color = TurboColors.EmeraldActive,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
                 }

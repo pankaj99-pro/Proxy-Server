@@ -105,9 +105,6 @@ dependencies {
     // WireGuard Official Android Tunnel Library (ChaCha20-Poly1305, GoBackend + Kernel)
     implementation("com.wireguard.android:tunnel:1.0.20230706")
 
-    // OpenVPN Fallback Protocol Support (ICS-OpenVPN remote AIDL / embedded engine)
-    implementation("com.github.schwabe:ics-openvpn:v0.7.52")
-
     // Dependency Injection (Hilt)
     implementation("com.google.dagger:hilt-android:2.54")
     ksp("com.google.dagger:hilt-android-compiler:2.54")

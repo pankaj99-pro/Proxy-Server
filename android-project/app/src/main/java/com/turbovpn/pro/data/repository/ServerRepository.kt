@@ -42,16 +42,16 @@ class ServerRepository @Inject constructor(
             async(Dispatchers.IO) {
                 val measuredRtt = withTimeoutOrNull(1500L) {
                     val primary = packetEngine.measureTcpHandshakeLatencyMs(
-                        host = server.endpointIp,
-                        port = server.port,
-                        timeoutMs = 1400,
-                        vpnService = null
+                        server.endpointIp,
+                        server.port,
+                        1400,
+                        null
                     )
                     if (primary > 0) primary else packetEngine.measureTcpHandshakeLatencyMs(
-                        host = server.endpointIp,
-                        port = 443,
-                        timeoutMs = 1400,
-                        vpnService = null
+                        server.endpointIp,
+                        443,
+                        1400,
+                        null
                     )
                 }
 

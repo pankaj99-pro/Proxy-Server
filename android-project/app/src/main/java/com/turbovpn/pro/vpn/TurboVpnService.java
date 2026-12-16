@@ -184,11 +184,21 @@ public class TurboVpnService extends VpnService {
 
         String action = intent.getAction();
         switch (action) {
-            case ACTION_CONNECT -> handleConnectIntent(intent, false);
-            case ACTION_SWITCH_SERVER -> handleConnectIntent(intent, true);
-            case ACTION_UPDATE_SPLIT_TUNNEL -> handleSplitTunnelUpdate(intent);
-            case ACTION_DISCONNECT -> handleDisconnect();
-            default -> Log.w(TAG, "Unknown intent action: " + action);
+            case ACTION_CONNECT:
+                handleConnectIntent(intent, false);
+                break;
+            case ACTION_SWITCH_SERVER:
+                handleConnectIntent(intent, true);
+                break;
+            case ACTION_UPDATE_SPLIT_TUNNEL:
+                handleSplitTunnelUpdate(intent);
+                break;
+            case ACTION_DISCONNECT:
+                handleDisconnect();
+                break;
+            default:
+                Log.w(TAG, "Unknown intent action: " + action);
+                break;
         }
 
         return START_STICKY;
@@ -213,7 +223,7 @@ public class TurboVpnService extends VpnService {
             Collections.addAll(excludedPackages, excludedArr);
         }
 
-        if (endpointIp == null || endpointIp.isBlank() || publicKey == null || publicKey.isBlank()) {
+        if (endpointIp == null || endpointIp.trim().isEmpty() || publicKey == null || publicKey.trim().isEmpty()) {
             broadcastState(TunnelState.DISCONNECTED, "Invalid server endpoint or WireGuard public key");
             stopSelfCleanly();
             return;
@@ -543,12 +553,21 @@ public class TurboVpnService extends VpnService {
     private void updateForegroundNotification() {
         String dl = formatThroughput(currentDownloadBps);
         String ul = formatThroughput(currentUploadBps);
-        String text = switch (currentState) {
-            case CONNECTED -> String.format(Locale.US, "%s (%s) • ↓ %s  ↑ %s", activeServerLabel, activeProtocol, dl, ul);
-            case SWITCHING -> "Switching node safely (Kill-Switch active)...";
-            case KILL_SWITCH_LOCKED -> "Kill Switch engaged — All traffic blocked";
-            default -> "Establishing encrypted tunnel...";
-        };
+        final String text;
+        switch (currentState) {
+            case CONNECTED:
+                text = String.format(Locale.US, "%s (%s) • ↓ %s  ↑ %s", activeServerLabel, activeProtocol, dl, ul);
+                break;
+            case SWITCHING:
+                text = "Switching node safely (Kill-Switch active)...";
+                break;
+            case KILL_SWITCH_LOCKED:
+                text = "Kill Switch engaged — All traffic blocked";
+                break;
+            default:
+                text = "Establishing encrypted tunnel...";
+                break;
+        }
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm != null) {
             nm.notify(NOTIFICATION_ID, buildTelemetryNotification(text));
@@ -615,7 +634,7 @@ public class TurboVpnService extends VpnService {
     }
 
     private static String nonNullOrEmpty(@Nullable String value, String fallback) {
-        return (value == null || value.isBlank()) ? fallback : value;
+        return (value == null || value.trim().isEmpty()) ? fallback : value;
     }
 
     private void stopSelfCleanly() {

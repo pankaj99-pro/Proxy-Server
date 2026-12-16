@@ -4,8 +4,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 enum class VpnProtocol(val displayName: String) {
-    WIREGUARD("WireGuard®"),
-    OPENVPN("OpenVPN")
+    WIREGUARD("WireGuard®")
 }
 
 enum class ConnectionStatus {

@@ -645,26 +645,16 @@ export const VpnPhoneViewport: React.FC<VpnPhoneViewportProps> = ({
           <div className="space-y-3 py-1">
             <h2 className="text-sm font-bold text-slate-100">Tunnel & Security Engine</h2>
             <div className="rounded-2xl border border-[#223344] bg-[#111C28] p-3 space-y-2">
-              <div className="text-xs font-semibold text-slate-200">VPN Protocol</div>
-              {(['WireGuard®', 'OpenVPN'] as VpnProtocolType[]).map((p) => (
+              <div className="text-xs font-semibold text-slate-200">VPN Tunnel Protocol</div>
+              {(['WireGuard®'] as VpnProtocolType[]).map((p) => (
                 <button
                   key={p}
                   type="button"
                   onClick={() => onChangeProtocol(p)}
-                  className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs transition-colors ${
-                    protocol === p
-                      ? 'border border-[#2CC8F2]/60 bg-[#163042] text-slate-100'
-                      : 'border border-transparent bg-[#0D1621] text-slate-400 hover:text-slate-200'
-                  }`}
+                  className="flex w-full items-center justify-between rounded-xl border border-[#2CC8F2]/60 bg-[#163042] px-3 py-2 text-xs text-slate-100 transition-colors"
                 >
-                  <span>
-                    {p === 'WireGuard®'
-                      ? 'WireGuard® (ChaCha20-Poly1305 · GoBackend)'
-                      : 'OpenVPN (ICS-OpenVPN TCP Fallback)'}
-                  </span>
-                  <span className={protocol === p ? 'text-[#2FE59B] font-semibold' : ''}>
-                    {protocol === p ? 'Active' : 'Standby'}
-                  </span>
+                  <span>WireGuard® (ChaCha20-Poly1305 · GoBackend)</span>
+                  <span className="text-[#2FE59B] font-semibold">Supported · Active</span>
                 </button>
               ))}
             </div>

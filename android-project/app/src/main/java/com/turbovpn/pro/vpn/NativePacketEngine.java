@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /**
  * Low-level Java + JNI packet and socket telemetry engine.
  * Handles VpnService socket protection, real TCP handshake RTT probing,
- * and native socket buffer optimization for WireGuard / OpenVPN tunnels.
+ * and native socket buffer optimization for WireGuard tunnels.
  */
 public final class NativePacketEngine {
 

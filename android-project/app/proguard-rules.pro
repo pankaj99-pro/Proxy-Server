@@ -1,0 +1,3 @@
+-keep class com.wireguard.** { *; }
+-keep class com.turbovpn.pro.vpn.** { *; }
+-keepattributes Signature,InnerClasses,EnclosingMethod

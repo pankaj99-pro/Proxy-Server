@@ -1,0 +1,6 @@
+{
+  "name": "VPN PRO — WireGuard Android & Live Telemetry",
+  "description": "Production Kotlin and Java WireGuard VPN engineering suite with live network latency probing, real-time throughput telemetry, split tunneling, and Ubuntu BBR node provisioning.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

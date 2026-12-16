@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.SystemClock
+import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -18,6 +19,7 @@ import com.turbovpn.pro.data.repository.ServerRepository
 import com.turbovpn.pro.split.SplitTunnelManager
 import com.turbovpn.pro.telemetry.LiveTelemetryCollector
 import com.turbovpn.pro.vpn.TurboVpnService
+import com.turbovpn.pro.vpn.VpnConnectionManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Job
@@ -45,8 +47,11 @@ data class VpnUiState(
     val installedApps: List<AppSplitInfo> = emptyList(),
     val excludedPackageCount: Int = 0,
     val isProbingServers: Boolean = false,
+    val isConnecting: Boolean = false,
     val isLoadingIp: Boolean = false,
     val needsVpnPermissionIntent: Boolean = false,
+    val controlPlaneUrl: String = "",
+    val clientPublicKey: String = "",
     val errorBanner: String? = null
 )
 
@@ -54,14 +59,21 @@ data class VpnUiState(
 class VpnViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
     private val serverRepository: ServerRepository,
+    private val vpnConnectionManager: VpnConnectionManager,
     private val telemetryCollector: LiveTelemetryCollector,
     private val splitTunnelManager: SplitTunnelManager
 ) : ViewModel() {
 
+    companion object {
+        private const val TAG = "ServerViewModel"
+    }
+
     private val _uiState = MutableStateFlow(
         VpnUiState(
             splitTunnelEnabled = splitTunnelManager.isSplitTunnelEnabled(),
-            excludedPackageCount = splitTunnelManager.getExcludedPackages().size
+            excludedPackageCount = splitTunnelManager.getExcludedPackages().size,
+            controlPlaneUrl = serverRepository.getControlPlaneUrl(),
+            clientPublicKey = vpnConnectionManager.getClientPublicKeyBase64()
         )
     )
     val uiState: StateFlow<VpnUiState> = _uiState.asStateFlow()
@@ -83,7 +95,16 @@ class VpnViewModel @Inject constructor(
             val elapsedBase = intent.getLongExtra(TurboVpnService.EXTRA_CONNECTED_ELAPSED_MS, 0L)
             val err = intent.getStringExtra(TurboVpnService.EXTRA_ERROR_MESSAGE)
 
-            _uiState.update { it.copy(connectionStatus = status, errorBanner = err) }
+            Log.i(TAG, "Tunnel state broadcast received: status=$status error=$err")
+
+            val transitioning = status == ConnectionStatus.CONNECTING || status == ConnectionStatus.SWITCHING
+            _uiState.update {
+                it.copy(
+                    connectionStatus = status,
+                    isConnecting = transitioning,
+                    errorBanner = err ?: if (status == ConnectionStatus.CONNECTED) null else it.errorBanner
+                )
+            }
 
             when (status) {
                 ConnectionStatus.CONNECTED -> {
@@ -122,6 +143,67 @@ class VpnViewModel @Inject constructor(
         loadInstalledApps()
     }
 
+    fun clearError() {
+        _uiState.update { it.copy(errorBanner = null) }
+    }
+
+    fun saveControlPlaneUrl(rawUrl: String) {
+        serverRepository.setControlPlaneUrl(rawUrl)
+            .onSuccess { normalized ->
+                _uiState.update { it.copy(controlPlaneUrl = normalized, errorBanner = null) }
+                refreshAndProbeServers()
+            }
+            .onFailure { err ->
+                Log.w(TAG, "Invalid Control Plane URL: ${err.message}")
+                _uiState.update { it.copy(errorBanner = err.message ?: "Invalid Control Plane URL") }
+            }
+    }
+
+    fun addManualWireGuardNode(
+        label: String,
+        endpointIp: String,
+        port: Int,
+        serverPublicKey: String,
+        clientAddress: String,
+        dns: String,
+        agentUrl: String?
+    ) {
+        serverRepository.addManualNode(
+            label = label,
+            endpointIp = endpointIp,
+            port = port,
+            serverPublicKey = serverPublicKey,
+            clientAddress = clientAddress,
+            dns = dns,
+            agentUrl = agentUrl
+        ).onSuccess { created ->
+            Log.i(TAG, "Manual WireGuard node added: ${created.serverId}")
+            _uiState.update {
+                it.copy(
+                    activeServer = created,
+                    autoFastestMode = false,
+                    errorBanner = null
+                )
+            }
+            refreshAndProbeServers()
+        }.onFailure { err ->
+            Log.w(TAG, "Failed adding manual WireGuard node: ${err.message}")
+            _uiState.update { it.copy(errorBanner = err.message ?: "Failed to save WireGuard node") }
+        }
+    }
+
+    fun deleteManualNode(serverId: String) {
+        serverRepository.removeManualNode(serverId)
+        _uiState.update { state ->
+            val remaining = state.servers.filterNot { it.serverId == serverId }
+            state.copy(
+                servers = remaining,
+                activeServer = if (state.activeServer?.serverId == serverId) remaining.firstOrNull() else state.activeServer
+            )
+        }
+        refreshAndProbeServers()
+    }
+
     fun refreshPublicIp() {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingIp = true) }
@@ -129,7 +211,8 @@ class VpnViewModel @Inject constructor(
                 .onSuccess { ip ->
                     _uiState.update { it.copy(publicIpTelemetry = ip, isLoadingIp = false) }
                 }
-                .onFailure {
+                .onFailure { err ->
+                    Log.w(TAG, "Public IP refresh failed: ${err.message}")
                     _uiState.update { it.copy(isLoadingIp = false) }
                 }
         }
@@ -137,10 +220,12 @@ class VpnViewModel @Inject constructor(
 
     fun refreshAndProbeServers() {
         viewModelScope.launch {
+            Log.i(TAG, "Starting server refresh and latency probe")
             _uiState.update { it.copy(isProbingServers = true, errorBanner = null) }
             serverRepository.fetchAndProbeServers()
                 .onSuccess { rankedServers ->
                     val fastest = serverRepository.selectFastestServer(rankedServers)
+                    Log.i(TAG, "Server refresh succeeded: count=${rankedServers.size} optimal=${fastest?.serverId}")
                     _uiState.update { state ->
                         val currentSelected = state.activeServer?.let { curr ->
                             rankedServers.find { it.serverId == curr.serverId }
@@ -149,15 +234,18 @@ class VpnViewModel @Inject constructor(
                             servers = rankedServers,
                             optimalServer = fastest,
                             activeServer = if (state.autoFastestMode) fastest else (currentSelected ?: fastest),
-                            isProbingServers = false
+                            isProbingServers = false,
+                            errorBanner = null
                         )
                     }
                 }
                 .onFailure { err ->
+                    val message = err.localizedMessage ?: "Failed to load VPN servers"
+                    Log.e(TAG, "Server refresh failed: $message", err)
                     _uiState.update {
                         it.copy(
                             isProbingServers = false,
-                            errorBanner = err.localizedMessage ?: "Failed to probe global VPN nodes"
+                            errorBanner = message
                         )
                     }
                 }
@@ -187,45 +275,80 @@ class VpnViewModel @Inject constructor(
     }
 
     fun onVpnPermissionGranted() {
+        Log.i(TAG, "Android VPN permission granted by user")
         _uiState.update { it.copy(needsVpnPermissionIntent = false) }
         connectToTargetServer()
     }
 
     fun onVpnPermissionDenied() {
+        Log.w(TAG, "Android VPN permission denied by user")
         _uiState.update {
             it.copy(
                 needsVpnPermissionIntent = false,
+                isConnecting = false,
                 errorBanner = "Android VPN permission is required to establish an encrypted tunnel."
             )
         }
     }
 
     private fun connectToTargetServer() {
-        if (!TurboVpnService.isVpnPermissionGranted(context)) {
+        if (!vpnConnectionManager.hasVpnPermission()) {
+            Log.i(TAG, "Requesting Android VPN consent dialog")
             _uiState.update { it.copy(needsVpnPermissionIntent = true) }
             return
         }
 
         viewModelScope.launch {
+            _uiState.update { it.copy(isConnecting = true, errorBanner = null) }
+
             val state = _uiState.value
-            val target = if (state.autoFastestMode) {
-                val reProbed = if (state.servers.isNotEmpty()) {
-                    serverRepository.probeAllServersConcurrently(state.servers)
-                } else {
-                    emptyList()
-                }
-                serverRepository.selectFastestServer(reProbed) ?: state.activeServer
+            val currentList = if (state.servers.isNotEmpty()) {
+                state.servers
             } else {
-                state.activeServer ?: state.optimalServer
+                serverRepository.fetchAndProbeServers().getOrElse { err ->
+                    val msg = err.localizedMessage ?: "No VPN servers loaded. Configure your server URL or add a WireGuard node."
+                    Log.e(TAG, "Cannot connect: server list unavailable ($msg)")
+                    _uiState.update { it.copy(isConnecting = false, errorBanner = msg) }
+                    return@launch
+                }
+            }
+
+            val target = if (state.autoFastestMode) {
+                val reProbed = serverRepository.probeAllServersConcurrently(currentList)
+                val fastest = serverRepository.selectFastestServer(reProbed) ?: state.activeServer
+                _uiState.update { it.copy(servers = reProbed, optimalServer = fastest) }
+                fastest
+            } else {
+                state.activeServer ?: serverRepository.selectFastestServer(currentList)
             }
 
             if (target == null) {
-                _uiState.update { it.copy(errorBanner = "No reachable VPN servers available.") }
+                val msg = "No VPN servers available. Open Servers -> Configure Server to connect your backend or add a WireGuard node."
+                Log.w(TAG, msg)
+                _uiState.update { it.copy(isConnecting = false, errorBanner = msg) }
                 return@launch
             }
 
-            _uiState.update { it.copy(activeServer = target, errorBanner = null) }
-            dispatchServiceIntent(TurboVpnService.ACTION_CONNECT, target)
+            startOrSwitchTunnel(target, isSwitch = false)
+        }
+    }
+
+    private suspend fun startOrSwitchTunnel(target: VpnServer, isSwitch: Boolean) {
+        val state = _uiState.value
+        val result = vpnConnectionManager.connectOrSwitch(
+            server = target,
+            isSwitch = isSwitch,
+            protocol = state.selectedProtocol,
+            killSwitchEnabled = state.killSwitchEnabled,
+            splitTunnelEnabled = state.splitTunnelEnabled,
+            excludedPackages = splitTunnelManager.getExcludedPackages().toTypedArray()
+        )
+        result.onSuccess { resolvedServer ->
+            _uiState.update { it.copy(activeServer = resolvedServer, errorBanner = null) }
+        }.onFailure { err ->
+            val msg = err.localizedMessage ?: "Failed to initiate WireGuard connection"
+            Log.e(TAG, "startOrSwitchTunnel failed: $msg", err)
+            _uiState.update { it.copy(isConnecting = false, errorBanner = msg) }
         }
     }
 
@@ -239,22 +362,33 @@ class VpnViewModel @Inject constructor(
             )
         }
         if (currentStatus == ConnectionStatus.CONNECTED) {
-            if (!TurboVpnService.isVpnPermissionGranted(context)) {
+            if (!vpnConnectionManager.hasVpnPermission()) {
                 _uiState.update { it.copy(needsVpnPermissionIntent = true) }
                 return
             }
-            dispatchServiceIntent(TurboVpnService.ACTION_SWITCH_SERVER, server)
+            viewModelScope.launch {
+                _uiState.update { it.copy(isConnecting = true) }
+                startOrSwitchTunnel(server, isSwitch = true)
+            }
         }
     }
 
     fun selectFastestAutoServer() {
         viewModelScope.launch {
-            _uiState.update { it.copy(autoFastestMode = true, isProbingServers = true) }
+            _uiState.update { it.copy(autoFastestMode = true, isProbingServers = true, errorBanner = null) }
             val currentList = _uiState.value.servers
             val probed = if (currentList.isNotEmpty()) {
                 serverRepository.probeAllServersConcurrently(currentList)
             } else {
-                serverRepository.fetchAndProbeServers().getOrDefault(emptyList())
+                serverRepository.fetchAndProbeServers().getOrElse { err ->
+                    _uiState.update {
+                        it.copy(
+                            isProbingServers = false,
+                            errorBanner = err.localizedMessage ?: "Failed to probe servers"
+                        )
+                    }
+                    return@launch
+                }
             }
             val fastest = serverRepository.selectFastestServer(probed)
             _uiState.update {
@@ -266,7 +400,7 @@ class VpnViewModel @Inject constructor(
                 )
             }
             if (fastest != null && _uiState.value.connectionStatus == ConnectionStatus.CONNECTED) {
-                dispatchServiceIntent(TurboVpnService.ACTION_SWITCH_SERVER, fastest)
+                startOrSwitchTunnel(fastest, isSwitch = true)
             }
         }
     }
@@ -275,15 +409,10 @@ class VpnViewModel @Inject constructor(
         splitTunnelManager.setSplitTunnelEnabled(enabled)
         _uiState.update { it.copy(splitTunnelEnabled = enabled) }
         if (_uiState.value.connectionStatus == ConnectionStatus.CONNECTED) {
-            val intent = Intent(context, TurboVpnService::class.java).apply {
-                action = TurboVpnService.ACTION_UPDATE_SPLIT_TUNNEL
-                putExtra(TurboVpnService.EXTRA_SPLIT_ENABLED, enabled)
-                putExtra(
-                    TurboVpnService.EXTRA_EXCLUDED_APPS,
-                    splitTunnelManager.getExcludedPackages().toTypedArray()
-                )
-            }
-            ContextCompat.startForegroundService(context, intent)
+            vpnConnectionManager.updateSplitTunnel(
+                enabled = enabled,
+                excludedPackages = splitTunnelManager.getExcludedPackages().toTypedArray()
+            )
         }
     }
 
@@ -298,7 +427,10 @@ class VpnViewModel @Inject constructor(
             )
         }
         if (_uiState.value.splitTunnelEnabled && _uiState.value.connectionStatus == ConnectionStatus.CONNECTED) {
-            toggleSplitTunnelEnabled(true)
+            vpnConnectionManager.updateSplitTunnel(
+                enabled = true,
+                excludedPackages = updated.toTypedArray()
+            )
         }
     }
 
@@ -306,7 +438,9 @@ class VpnViewModel @Inject constructor(
         _uiState.update { it.copy(selectedProtocol = protocol) }
         val active = _uiState.value.activeServer
         if (_uiState.value.connectionStatus == ConnectionStatus.CONNECTED && active != null) {
-            dispatchServiceIntent(TurboVpnService.ACTION_SWITCH_SERVER, active)
+            viewModelScope.launch {
+                startOrSwitchTunnel(active, isSwitch = true)
+            }
         }
     }
 
@@ -314,33 +448,8 @@ class VpnViewModel @Inject constructor(
         _uiState.update { it.copy(killSwitchEnabled = enabled) }
     }
 
-    private fun dispatchServiceIntent(actionName: String, server: VpnServer) {
-        val state = _uiState.value
-        val intent = Intent(context, TurboVpnService::class.java).apply {
-            action = actionName
-            putExtra(TurboVpnService.EXTRA_SERVER_ID, server.serverId)
-            putExtra(TurboVpnService.EXTRA_SERVER_LABEL, server.displayTitle)
-            putExtra(TurboVpnService.EXTRA_ENDPOINT_IP, server.endpointIp)
-            putExtra(TurboVpnService.EXTRA_PORT, server.port)
-            putExtra(TurboVpnService.EXTRA_PUBLIC_KEY, server.publicKey)
-            putExtra(TurboVpnService.EXTRA_ALLOWED_IPS, server.allowedIPs)
-            putExtra(TurboVpnService.EXTRA_DNS, server.dns)
-            putExtra(TurboVpnService.EXTRA_PROTOCOL, state.selectedProtocol.name)
-            putExtra(TurboVpnService.EXTRA_KILL_SWITCH, state.killSwitchEnabled)
-            putExtra(TurboVpnService.EXTRA_SPLIT_ENABLED, state.splitTunnelEnabled)
-            putExtra(
-                TurboVpnService.EXTRA_EXCLUDED_APPS,
-                splitTunnelManager.getExcludedPackages().toTypedArray()
-            )
-        }
-        ContextCompat.startForegroundService(context, intent)
-    }
-
     private fun disconnectTunnel() {
-        val intent = Intent(context, TurboVpnService::class.java).apply {
-            action = TurboVpnService.ACTION_DISCONNECT
-        }
-        context.startService(intent)
+        vpnConnectionManager.disconnect()
     }
 
     private fun startMonotonicTimer() {

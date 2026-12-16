@@ -23,13 +23,19 @@ data class VpnServer(
     val city: String,
     val nodeTag: String,
     val endpointIp: String,
+    val probeHost: String? = null,
+    val probePort: Int? = null,
     val port: Int,
     val publicKey: String,
+    val clientAddress: String = "10.66.66.2/32",
     val allowedIPs: String = "0.0.0.0/0, ::/0",
     val dns: String = "1.1.1.1",
-    val capacityScore: Int,
-    val latitude: Double,
-    val longitude: Double,
+    val capacityScore: Int = 25,
+    val latitude: Double = 0.0,
+    val longitude: Double = 0.0,
+    val agentUrl: String? = null,
+    val isOperational: Boolean = true,
+    val isManualNode: Boolean = false,
     val measuredLatencyMs: Int? = null,
     val compositeScore: Double = Double.MAX_VALUE
 ) {
@@ -46,8 +52,24 @@ data class VpnServer(
 
 @Serializable
 data class ServerListResponse(
-    val updatedAt: String,
-    val servers: List<VpnServer>
+    val updatedAt: String = "",
+    val servers: List<VpnServer> = emptyList()
+)
+
+@Serializable
+data class PeerProvisionRequest(
+    val serverId: String? = null,
+    @SerialName("client_public_key") val clientPublicKey: String
+)
+
+@Serializable
+data class PeerProvisionResponse(
+    @SerialName("client_address") val clientAddress: String,
+    @SerialName("server_public_key") val serverPublicKey: String = "",
+    val endpoint: String = "",
+    val dns: String = "1.1.1.1",
+    @SerialName("allowed_ips") val allowedIps: String = "0.0.0.0/0, ::/0",
+    val mtu: Int = 1420
 )
 
 @Serializable
@@ -60,6 +82,25 @@ data class IpTelemetryResponse(
     val org: String = "",
     val latitude: Double = 0.0,
     val longitude: Double = 0.0
+)
+
+@Serializable
+data class IpWhoIsConnection(
+    val org: String = "",
+    val isp: String = ""
+)
+
+@Serializable
+data class IpWhoIsResponse(
+    val success: Boolean = true,
+    val ip: String = "",
+    val city: String = "",
+    val region: String = "",
+    val country: String = "",
+    @SerialName("country_code") val countryCode: String = "",
+    val latitude: Double = 0.0,
+    val longitude: Double = 0.0,
+    val connection: IpWhoIsConnection? = null
 )
 
 data class SpeedSample(

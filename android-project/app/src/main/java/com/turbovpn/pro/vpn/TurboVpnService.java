@@ -28,6 +28,7 @@ import androidx.core.app.NotificationCompat;
 
 import com.turbovpn.pro.MainActivity;
 import com.wireguard.android.backend.GoBackend;
+import com.wireguard.android.backend.Statistics;
 import com.wireguard.android.backend.Tunnel;
 import com.wireguard.config.Config;
 import com.wireguard.config.InetEndpoint;
@@ -40,6 +41,8 @@ import com.wireguard.crypto.KeyPair;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.util.Collections;
 import java.util.HashSet;
@@ -51,17 +54,21 @@ import java.util.concurrent.Executors;
 /**
  * Production Android VpnService supporting:
  * - Official WireGuard GoBackend ChaCha20-Poly1305 encrypted tunnel
- * - System-level Kill Switch (setBlocking(true) + Always-On + blackhole TUN hold)
- * - Zero-leak Instant Server Switching
- * - Per-App Split Tunneling via addDisallowedApplication
+ * - Handshake verification before transitioning to CONNECTED
+ * - System-level Kill Switch (blackhole TUN hold after an established session drops)
+ * - Zero-leak Instant Server Switching via GoBackend in-place reconfiguration
+ * - Per-App Split Tunneling via excludeApplications
  * - Android 14/15 FOREGROUND_SERVICE_TYPE_SPECIAL_USE live TrafficStats telemetry notification
  */
 public class TurboVpnService extends VpnService {
 
     private static final String TAG = "TurboVpnService";
+    private static final String WG_TAG = "WireGuardBackend";
     private static final String CHANNEL_ID = "turbovpn_tunnel_telemetry";
     private static final int NOTIFICATION_ID = 4109;
     private static final int TUN_MTU = 1420;
+    private static final long HANDSHAKE_TIMEOUT_MS = 6500L;
+    private static final long HANDSHAKE_POLL_INTERVAL_MS = 400L;
     private static final String PREFS_NAME = "turbovpn_service_state";
 
     public static final String ACTION_CONNECT = "com.turbovpn.pro.action.CONNECT";
@@ -170,6 +177,7 @@ public class TurboVpnService extends VpnService {
         clientKeyPair = loadOrGenerateClientKeyPair();
         connectivityManager = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
         registerPhysicalNetworkMonitor();
+        Log.i(TAG, "TurboVpnService created");
     }
 
     @Override
@@ -177,7 +185,6 @@ public class TurboVpnService extends VpnService {
         promoteToForeground("Initializing secure tunnel...");
 
         if (intent == null || intent.getAction() == null) {
-            // System Always-On VPN start: restore last configured profile immediately
             restoreAlwaysOnSession();
             return START_STICKY;
         }
@@ -224,6 +231,7 @@ public class TurboVpnService extends VpnService {
         }
 
         if (endpointIp == null || endpointIp.trim().isEmpty() || publicKey == null || publicKey.trim().isEmpty()) {
+            Log.e(TAG, "Invalid server endpoint or WireGuard public key");
             broadcastState(TunnelState.DISCONNECTED, "Invalid server endpoint or WireGuard public key");
             stopSelfCleanly();
             return;
@@ -232,13 +240,19 @@ public class TurboVpnService extends VpnService {
         persistActiveProfile(serverId, serverLabel, endpointIp, port, publicKey, clientAddress, allowedIPs, dns, protocol);
 
         tunnelExecutor.execute(() -> {
+            final boolean wasConnected = (currentState == TunnelState.CONNECTED);
             try {
+                if (!isVpnPermissionGranted(getApplicationContext())) {
+                    throw new SecurityException("Android VPN permission not granted.");
+                }
+
+                // Release any prior blackhole TUN on TurboVpnService so GoBackend$VpnService
+                // can acquire Android's active VPN interface without triggering onRevoke().
+                releaseBlackholeLockdown();
+
                 if (isServerSwitch) {
                     currentState = TunnelState.SWITCHING;
                     broadcastState(TunnelState.SWITCHING, null);
-                    // Hold a blocking blackhole TUN interface while swapping WireGuard peers
-                    // so zero unencrypted packets leak during reconfiguration.
-                    engageBlackholeLockdown(dns);
                 } else {
                     currentState = TunnelState.CONNECTING;
                     broadcastState(TunnelState.CONNECTING, null);
@@ -253,9 +267,8 @@ public class TurboVpnService extends VpnService {
                             "Unsupported protocol: " + protocol + ". Only WireGuard is supported."
                     );
                 }
-                establishWireGuardTunnel(endpointIp, port, publicKey, clientAddress, allowedIPs, dns);
 
-                releaseBlackholeLockdown();
+                establishWireGuardTunnel(endpointIp.trim(), port, publicKey.trim(), clientAddress, allowedIPs, dns);
 
                 if (!isServerSwitch || connectedElapsedBaseMs == 0L) {
                     connectedElapsedBaseMs = SystemClock.elapsedRealtime();
@@ -269,9 +282,11 @@ public class TurboVpnService extends VpnService {
                 broadcastState(TunnelState.CONNECTED, null);
                 mainHandler.removeCallbacks(telemetryNotificationTicker);
                 mainHandler.post(telemetryNotificationTicker);
+                Log.i(TAG, "Tunnel active and verified for " + serverLabel);
             } catch (Exception ex) {
                 Log.e(TAG, "Tunnel establishment failed", ex);
-                if (killSwitchEnabled) {
+                tearDownWireGuardQuietly();
+                if (killSwitchEnabled && (isServerSwitch || wasConnected)) {
                     engageBlackholeLockdown(dns);
                     currentState = TunnelState.KILL_SWITCH_LOCKED;
                     broadcastState(TunnelState.KILL_SWITCH_LOCKED, "Kill Switch armed: " + ex.getMessage());
@@ -293,6 +308,10 @@ public class TurboVpnService extends VpnService {
             String allowedIpsCidr,
             String dnsServer
     ) throws Exception {
+        clientKeyPair = loadOrGenerateClientKeyPair();
+        Key serverKey = Key.fromBase64(serverPublicKeyB64);
+        InetEndpoint.parse(endpointIp + ":" + port);
+
         Interface.Builder ifaceBuilder = new Interface.Builder()
                 .parsePrivateKey(clientKeyPair.getPrivateKey().toBase64())
                 .parseAddresses(clientAddressCidr)
@@ -300,7 +319,10 @@ public class TurboVpnService extends VpnService {
                 .setMtu(TUN_MTU);
 
         if (splitTunnelEnabled && !excludedPackages.isEmpty()) {
-            ifaceBuilder.excludeApplications(new HashSet<>(excludedPackages));
+            Set<String> validPackages = filterInstalledPackages(excludedPackages);
+            if (!validPackages.isEmpty()) {
+                ifaceBuilder.excludeApplications(validPackages);
+            }
         }
 
         Peer.Builder peerBuilder = new Peer.Builder()
@@ -314,13 +336,119 @@ public class TurboVpnService extends VpnService {
                 .addPeer(peerBuilder.build())
                 .build();
 
-        // Validate endpoint and peer keys cleanly before applying
-        InetEndpoint.parse(endpointIp + ":" + port);
-        Key.fromBase64(serverPublicKeyB64);
-
-        // If already UP, GoBackend.setState seamlessly reconfigures the interface
+        Log.i(WG_TAG, "Starting GoBackend tunnel -> endpoint=" + endpointIp + ":" + port + " clientAddr=" + clientAddressCidr);
         goBackend.setState(activeTunnel, Tunnel.State.UP, wgConfig);
-        Log.i(TAG, "WireGuard ChaCha20-Poly1305 tunnel UP -> " + endpointIp + ":" + port);
+        Log.i(WG_TAG, "GoBackend interface UP; verifying WireGuard peer handshake...");
+
+        verifyWireGuardHandshake(serverKey, endpointIp, port);
+    }
+
+    private void verifyWireGuardHandshake(Key serverKey, String endpointIp, int port) throws Exception {
+        long deadlineMs = SystemClock.elapsedRealtime() + HANDSHAKE_TIMEOUT_MS;
+        long lastRx = 0L;
+        long lastTx = 0L;
+        long lastHandshakeMs = 0L;
+
+        while (SystemClock.elapsedRealtime() < deadlineMs) {
+            if (currentState == TunnelState.DISCONNECTED) {
+                throw new InterruptedException("Connection cancelled by user");
+            }
+            try {
+                Statistics stats = goBackend.getStatistics(activeTunnel);
+                if (stats != null) {
+                    long totalRx = stats.totalRx();
+                    long totalTx = stats.totalTx();
+                    Statistics.PeerStats peerStats = stats.peer(serverKey);
+                    long hsMs = peerStats != null ? readPeerStatLong(peerStats, "latestHandshakeEpochMillis") : 0L;
+                    long peerRx = peerStats != null ? readPeerStatLong(peerStats, "rxBytes") : totalRx;
+
+                    lastRx = Math.max(totalRx, peerRx);
+                    lastTx = totalTx;
+                    lastHandshakeMs = hsMs;
+
+                    if (hsMs > 0L || peerRx > 0L || totalRx > 0L) {
+                        Log.i(
+                                WG_TAG,
+                                "Handshake verified with " + endpointIp + ":" + port
+                                        + " (handshakeEpochMs=" + hsMs + ", rxBytes=" + lastRx + ", txBytes=" + lastTx + ")"
+                        );
+                        return;
+                    }
+                }
+            } catch (Exception statsEx) {
+                Log.w(WG_TAG, "Error polling GoBackend statistics: " + statsEx.getMessage());
+            }
+
+            try {
+                Thread.sleep(HANDSHAKE_POLL_INTERVAL_MS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw ie;
+            }
+        }
+
+        Log.e(
+                WG_TAG,
+                "Handshake timeout with " + endpointIp + ":" + port
+                        + " (handshakeEpochMs=" + lastHandshakeMs + ", rxBytes=" + lastRx + ", txBytes=" + lastTx + ")"
+        );
+        throw new IOException(
+                "WireGuard handshake timed out with " + endpointIp + ":" + port
+                        + " (0 bytes received). Check UDP/" + port + " reachability and confirm this device's WireGuard public key is authorized on the server."
+        );
+    }
+
+    private static long readPeerStatLong(Object peerStats, String name) {
+        if (peerStats == null) {
+            return 0L;
+        }
+        try {
+            Method m = peerStats.getClass().getMethod(name);
+            Object val = m.invoke(peerStats);
+            if (val instanceof Number) {
+                return ((Number) val).longValue();
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            Field f = peerStats.getClass().getField(name);
+            Object val = f.get(peerStats);
+            if (val instanceof Number) {
+                return ((Number) val).longValue();
+            }
+        } catch (Exception ignored) {
+        }
+        return 0L;
+    }
+
+    private Set<String> filterInstalledPackages(Set<String> requestedPackages) {
+        Set<String> valid = new HashSet<>();
+        PackageManager pm = getPackageManager();
+        synchronized (excludedPackages) {
+            for (String pkg : requestedPackages) {
+                if (pkg == null || pkg.trim().isEmpty()) {
+                    continue;
+                }
+                try {
+                    pm.getApplicationInfo(pkg, 0);
+                    valid.add(pkg);
+                } catch (PackageManager.NameNotFoundException e) {
+                    Log.w(TAG, "Ignoring uninstalled split-tunnel package: " + pkg);
+                }
+            }
+        }
+        return valid;
+    }
+
+    private void tearDownWireGuardQuietly() {
+        try {
+            if (goBackend != null && activeTunnel != null) {
+                goBackend.setState(activeTunnel, Tunnel.State.DOWN, null);
+                Log.i(WG_TAG, "GoBackend tunnel set to DOWN");
+            }
+        } catch (Exception e) {
+            Log.w(WG_TAG, "Failed to bring GoBackend tunnel DOWN cleanly: " + e.getMessage());
+        }
     }
 
     /**
@@ -425,13 +553,7 @@ public class TurboVpnService extends VpnService {
     private void handleDisconnect() {
         tunnelExecutor.execute(() -> {
             mainHandler.removeCallbacks(telemetryNotificationTicker);
-            try {
-                if (activeTunnel != null && activeTunnel.getState() == Tunnel.State.UP) {
-                    goBackend.setState(activeTunnel, Tunnel.State.DOWN, null);
-                }
-            } catch (Exception ex) {
-                Log.e(TAG, "Error stopping WireGuard tunnel", ex);
-            }
+            tearDownWireGuardQuietly();
             releaseBlackholeLockdown();
             connectedElapsedBaseMs = 0L;
             currentDownloadBps = 0.0;
@@ -500,14 +622,14 @@ public class TurboVpnService extends VpnService {
 
             @Override
             public void onLost(@NonNull Network network) {
-                Log.w(TAG, "Physical uplink lost: " + network);
-                if (killSwitchEnabled && currentState == TunnelState.CONNECTED) {
-                    engageBlackholeLockdown("1.1.1.1");
-                    updateForegroundNotification();
-                }
+                Log.w(TAG, "Physical uplink lost: " + network + " (WireGuard TUN holds non-bypassed routes)");
             }
         };
-        connectivityManager.registerNetworkCallback(request, networkCallback);
+        try {
+            connectivityManager.registerNetworkCallback(request, networkCallback);
+        } catch (Exception ex) {
+            Log.w(TAG, "Failed to register physical network monitor", ex);
+        }
     }
 
     private KeyPair loadOrGenerateClientKeyPair() {

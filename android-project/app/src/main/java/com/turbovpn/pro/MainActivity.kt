@@ -78,7 +78,11 @@ class MainActivity : ComponentActivity() {
                     onToggleSplitTunnel = viewModel::toggleSplitTunnelEnabled,
                     onToggleAppExclusion = viewModel::toggleAppExclusion,
                     onSelectProtocol = viewModel::setProtocol,
-                    onToggleKillSwitch = viewModel::setKillSwitchEnabled
+                    onToggleKillSwitch = viewModel::setKillSwitchEnabled,
+                    onDismissError = viewModel::clearError,
+                    onSaveControlPlaneUrl = viewModel::saveControlPlaneUrl,
+                    onAddManualNode = viewModel::addManualWireGuardNode,
+                    onDeleteManualNode = viewModel::deleteManualNode
                 )
             }
         }

@@ -33,26 +33,41 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccountCircle
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AltRoute
 import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -66,6 +81,8 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -97,9 +114,15 @@ fun VpnProRootScreen(
     onToggleSplitTunnel: (Boolean) -> Unit,
     onToggleAppExclusion: (String) -> Unit,
     onSelectProtocol: (VpnProtocol) -> Unit,
-    onToggleKillSwitch: (Boolean) -> Unit
+    onToggleKillSwitch: (Boolean) -> Unit,
+    onDismissError: () -> Unit,
+    onSaveControlPlaneUrl: (String) -> Unit,
+    onAddManualNode: (String, String, Int, String, String, String, String?) -> Unit,
+    onDeleteManualNode: (String) -> Unit
 ) {
     var selectedTabIndex by remember { mutableIntStateOf(0) }
+    var showBackendUrlDialog by remember { mutableStateOf(false) }
+    var showAddNodeDialog by remember { mutableStateOf(false) }
     val tabs = BottomTab.entries
 
     Scaffold(
@@ -135,7 +158,9 @@ fun VpnProRootScreen(
                     uiState = uiState,
                     onToggleConnect = onToggleConnect,
                     onOpenServers = { selectedTabIndex = 1 },
-                    onToggleSplitTunnel = onToggleSplitTunnel
+                    onToggleSplitTunnel = onToggleSplitTunnel,
+                    onRetryRefresh = onRefreshServers,
+                    onDismissError = onDismissError
                 )
                 BottomTab.SERVERS -> ServersListTab(
                     uiState = uiState,
@@ -147,7 +172,11 @@ fun VpnProRootScreen(
                         onSelectAutoFastest()
                         selectedTabIndex = 0
                     },
-                    onRefreshServers = onRefreshServers
+                    onRefreshServers = onRefreshServers,
+                    onOpenBackendDialog = { showBackendUrlDialog = true },
+                    onOpenAddNodeDialog = { showAddNodeDialog = true },
+                    onDeleteManualNode = onDeleteManualNode,
+                    onDismissError = onDismissError
                 )
                 BottomTab.MAP -> GlobalMapTab(
                     uiState = uiState,
@@ -161,10 +190,34 @@ fun VpnProRootScreen(
                 BottomTab.SETTINGS -> SettingsTab(
                     uiState = uiState,
                     onSelectProtocol = onSelectProtocol,
-                    onToggleKillSwitch = onToggleKillSwitch
+                    onToggleKillSwitch = onToggleKillSwitch,
+                    onOpenBackendDialog = { showBackendUrlDialog = true },
+                    onOpenAddNodeDialog = { showAddNodeDialog = true }
                 )
             }
         }
+    }
+
+    if (showBackendUrlDialog) {
+        ConfigureBackendUrlDialog(
+            initialUrl = uiState.controlPlaneUrl,
+            onDismiss = { showBackendUrlDialog = false },
+            onSave = { url ->
+                onSaveControlPlaneUrl(url)
+                showBackendUrlDialog = false
+            }
+        )
+    }
+
+    if (showAddNodeDialog) {
+        AddManualWireGuardNodeDialog(
+            clientPublicKey = uiState.clientPublicKey,
+            onDismiss = { showAddNodeDialog = false },
+            onSave = { label, ip, port, pubKey, clientAddr, dns, agentUrl ->
+                onAddManualNode(label, ip, port, pubKey, clientAddr, dns, agentUrl)
+                showAddNodeDialog = false
+            }
+        )
     }
 }
 
@@ -251,12 +304,15 @@ private fun HomeDashboardTab(
     uiState: VpnUiState,
     onToggleConnect: () -> Unit,
     onOpenServers: () -> Unit,
-    onToggleSplitTunnel: (Boolean) -> Unit
+    onToggleSplitTunnel: (Boolean) -> Unit,
+    onRetryRefresh: () -> Unit,
+    onDismissError: () -> Unit
 ) {
     val active = uiState.activeServer
     val optimal = uiState.optimalServer ?: active
     val isConnected = uiState.connectionStatus == ConnectionStatus.CONNECTED
-    val isConnecting = uiState.connectionStatus == ConnectionStatus.CONNECTING ||
+    val isConnecting = uiState.isConnecting ||
+        uiState.connectionStatus == ConnectionStatus.CONNECTING ||
         uiState.connectionStatus == ConnectionStatus.SWITCHING
 
     Column(
@@ -266,6 +322,15 @@ private fun HomeDashboardTab(
             .padding(horizontal = 16.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        uiState.errorBanner?.let { message ->
+            ErrorBannerCard(
+                message = message,
+                onRetry = onRetryRefresh,
+                onConfigure = onOpenServers,
+                onDismiss = onDismissError
+            )
+        }
+
         // 1. Live Status Header Card
         Surface(
             shape = RoundedCornerShape(14.dp),
@@ -283,7 +348,7 @@ private fun HomeDashboardTab(
                     ConnectionStatus.CONNECTED -> TurboColors.EmeraldActive
                     ConnectionStatus.CONNECTING, ConnectionStatus.SWITCHING -> TurboColors.CyanGlow
                     ConnectionStatus.KILL_SWITCH_LOCKED -> TurboColors.AmberWarn
-                    ConnectionStatus.DISCONNECTED -> TurboColors.TextMuted
+                    ConnectionStatus.DISCONNECTED -> if (uiState.isConnecting) TurboColors.CyanGlow else TurboColors.TextMuted
                 }
                 Box(
                     modifier = Modifier
@@ -297,12 +362,12 @@ private fun HomeDashboardTab(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        val headerText = when (uiState.connectionStatus) {
-                            ConnectionStatus.CONNECTED -> "SECURE · CONNECTED"
-                            ConnectionStatus.CONNECTING -> "HANDSHAKE · CONNECTING"
-                            ConnectionStatus.SWITCHING -> "ROTATING · ZERO-LEAK SWITCH"
-                            ConnectionStatus.KILL_SWITCH_LOCKED -> "KILL SWITCH · TRAFFIC BLOCKED"
-                            ConnectionStatus.DISCONNECTED -> "UNPROTECTED · STANDBY"
+                        val headerText = when {
+                            uiState.connectionStatus == ConnectionStatus.CONNECTED -> "SECURE · CONNECTED"
+                            uiState.connectionStatus == ConnectionStatus.SWITCHING -> "ROTATING · ZERO-LEAK SWITCH"
+                            uiState.connectionStatus == ConnectionStatus.CONNECTING || uiState.isConnecting -> "HANDSHAKE · CONNECTING"
+                            uiState.connectionStatus == ConnectionStatus.KILL_SWITCH_LOCKED -> "KILL SWITCH · TRAFFIC BLOCKED"
+                            else -> "UNPROTECTED · STANDBY"
                         }
                         Text(
                             text = headerText,
@@ -319,7 +384,7 @@ private fun HomeDashboardTab(
                     }
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = active?.displayTitle ?: "Probing global nodes...",
+                        text = active?.displayTitle ?: if (uiState.isProbingServers) "Probing global nodes..." else "No server configured",
                         color = TurboColors.TextPrimary,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -855,11 +920,82 @@ private fun SpeedSplineChart(
 }
 
 @Composable
+private fun ErrorBannerCard(
+    message: String,
+    onRetry: () -> Unit,
+    onConfigure: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = Color(0xFF2B151B),
+        border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.65f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.Top) {
+                    Icon(
+                        imageVector = Icons.Outlined.ErrorOutline,
+                        contentDescription = "Error",
+                        tint = Color(0xFFFCA5A5),
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = message,
+                        color = Color(0xFFFEE2E2),
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(24.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Close,
+                        contentDescription = "Dismiss error",
+                        tint = Color(0xFFFCA5A5),
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "Retry",
+                    color = TurboColors.CyanGlow,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable(onClick = onRetry)
+                )
+                Text(
+                    text = "Configure Server",
+                    color = TurboColors.EmeraldActive,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable(onClick = onConfigure)
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun ServersListTab(
     uiState: VpnUiState,
     onSelectServer: (VpnServer) -> Unit,
     onSelectAutoFastest: () -> Unit,
-    onRefreshServers: () -> Unit
+    onRefreshServers: () -> Unit,
+    onOpenBackendDialog: () -> Unit,
+    onOpenAddNodeDialog: () -> Unit,
+    onDeleteManualNode: (String) -> Unit,
+    onDismissError: () -> Unit
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -872,19 +1008,64 @@ private fun ServersListTab(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "Global WireGuard Nodes",
-                    color = TurboColors.TextPrimary,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                IconButton(onClick = onRefreshServers) {
-                    Icon(
-                        imageVector = Icons.Outlined.Refresh,
-                        contentDescription = "Re-probe all servers",
-                        tint = TurboColors.CyanGlow
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "WireGuard Nodes",
+                        color = TurboColors.TextPrimary,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    val backendLabel = uiState.controlPlaneUrl.ifBlank { "No Control Plane URL set" }
+                    Text(
+                        text = backendLabel,
+                        color = TurboColors.TextSecondary,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onOpenAddNodeDialog) {
+                        Icon(
+                            imageVector = Icons.Outlined.Add,
+                            contentDescription = "Add WireGuard node",
+                            tint = TurboColors.EmeraldActive
+                        )
+                    }
+                    IconButton(onClick = onOpenBackendDialog) {
+                        Icon(
+                            imageVector = Icons.Outlined.Link,
+                            contentDescription = "Configure Backend URL",
+                            tint = TurboColors.CyanGlow
+                        )
+                    }
+                    IconButton(onClick = onRefreshServers) {
+                        if (uiState.isProbingServers) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = TurboColors.CyanGlow
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Outlined.Refresh,
+                                contentDescription = "Re-probe all servers",
+                                tint = TurboColors.CyanGlow
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        uiState.errorBanner?.let { message ->
+            item {
+                ErrorBannerCard(
+                    message = message,
+                    onRetry = onRefreshServers,
+                    onConfigure = onOpenBackendDialog,
+                    onDismiss = onDismissError
+                )
             }
         }
 
@@ -902,7 +1083,7 @@ private fun ServersListTab(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "Auto / Fastest Smart-Connect",
                             color = TurboColors.EmeraldActive,
@@ -916,7 +1097,7 @@ private fun ServersListTab(
                         )
                     }
                     Text(
-                        text = uiState.optimalServer?.shortTitle ?: "Probing...",
+                        text = uiState.optimalServer?.shortTitle ?: if (uiState.isProbingServers) "Probing..." else "None",
                         color = TurboColors.TextPrimary,
                         fontSize = 12.sp,
                         fontFamily = FontFamily.Monospace
@@ -925,8 +1106,54 @@ private fun ServersListTab(
             }
         }
 
+        if (uiState.servers.isEmpty() && !uiState.isProbingServers) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = TurboColors.CardSurface,
+                    border = BorderStroke(1.dp, TurboColors.CardBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "No VPN Servers Loaded",
+                            color = TurboColors.TextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Connect an HTTPS Control Plane URL (/api/servers) or add your WireGuard VPS node directly using its public IP, UDP port, and public key.",
+                            color = TurboColors.TextSecondary,
+                            fontSize = 12.sp
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(
+                                onClick = onOpenAddNodeDialog,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = TurboColors.EmeraldActive,
+                                    contentColor = TurboColors.DeepObsidian
+                                )
+                            ) {
+                                Text("Add WireGuard Node", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            OutlinedButton(
+                                onClick = onOpenBackendDialog,
+                                border = BorderStroke(1.dp, TurboColors.CyanGlow)
+                            ) {
+                                Text("Set Backend URL", color = TurboColors.CyanGlow, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         items(uiState.servers, key = { it.serverId }) { server ->
             val isSelected = server.serverId == uiState.activeServer?.serverId
+            val isOperable = server.isOperational || server.isManualNode
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = TurboColors.CardSurface,
@@ -943,7 +1170,10 @@ private fun ServersListTab(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
                         Text(text = countryCodeToFlag(server.countryCode), fontSize = 20.sp)
                         Spacer(modifier = Modifier.width(12.dp))
                         Column {
@@ -951,29 +1181,43 @@ private fun ServersListTab(
                                 text = server.displayTitle,
                                 color = TurboColors.TextPrimary,
                                 fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "${server.endpointIp}:${server.port}",
-                                color = TurboColors.TextSecondary,
+                                text = "${server.endpointIp}:${server.port}" + if (!isOperable) " · No agent" else "",
+                                color = if (isOperable) TurboColors.TextSecondary else TurboColors.AmberWarn,
                                 fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace
                             )
                         }
                     }
-                    Column(horizontalAlignment = Alignment.End) {
-                        Text(
-                            text = server.measuredLatencyMs?.let { "${it} ms" } ?: "Timeout",
-                            color = if ((server.measuredLatencyMs ?: 999) < 80) TurboColors.EmeraldActive else TurboColors.AmberWarn,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace
-                        )
-                        Text(
-                            text = "Load: ${server.capacityScore}%",
-                            color = TurboColors.TextSecondary,
-                            fontSize = 11.sp
-                        )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text(
+                                text = server.measuredLatencyMs?.let { "${it} ms" } ?: if (server.isManualNode) "Manual" else "Timeout",
+                                color = if ((server.measuredLatencyMs ?: 999) < 80 || server.isManualNode) TurboColors.EmeraldActive else TurboColors.AmberWarn,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            Text(
+                                text = "Load: ${server.capacityScore}%",
+                                color = TurboColors.TextSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                        if (server.isManualNode) {
+                            IconButton(onClick = { onDeleteManualNode(server.serverId) }) {
+                                Icon(
+                                    imageVector = Icons.Outlined.DeleteOutline,
+                                    contentDescription = "Delete custom node",
+                                    tint = TurboColors.TextSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1129,11 +1373,17 @@ private fun SplitTunnelTab(
 private fun SettingsTab(
     uiState: VpnUiState,
     onSelectProtocol: (VpnProtocol) -> Unit,
-    onToggleKillSwitch: (Boolean) -> Unit
+    onToggleKillSwitch: (Boolean) -> Unit,
+    onOpenBackendDialog: () -> Unit,
+    onOpenAddNodeDialog: () -> Unit
 ) {
+    val clipboard = LocalClipboardManager.current
+    var copiedKey by remember { mutableStateOf(false) }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -1202,7 +1452,7 @@ private fun SettingsTab(
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "Enforces setBlocking(true) and blackhole TUN lockdown if node drops.",
+                        text = "Engages blackhole TUN lockdown if an active tunnel drops during server rotation.",
                         color = TurboColors.TextSecondary,
                         fontSize = 12.sp
                     )
@@ -1213,7 +1463,278 @@ private fun SettingsTab(
                 )
             }
         }
+
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = TurboColors.CardSurface,
+            border = BorderStroke(1.dp, TurboColors.CardBorder),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Control Plane & Node Setup",
+                    color = TurboColors.TextPrimary,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Backend URL: " + uiState.controlPlaneUrl.ifBlank { "Not configured" },
+                    color = TurboColors.TextSecondary,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(
+                        onClick = onOpenBackendDialog,
+                        border = BorderStroke(1.dp, TurboColors.CyanGlow)
+                    ) {
+                        Text("Configure URL", color = TurboColors.CyanGlow, fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onOpenAddNodeDialog,
+                        border = BorderStroke(1.dp, TurboColors.EmeraldActive)
+                    ) {
+                        Text("+ WireGuard Node", color = TurboColors.EmeraldActive, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = TurboColors.CardSurface,
+            border = BorderStroke(1.dp, TurboColors.CardBorder),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Device WireGuard Public Key",
+                        color = TurboColors.TextPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    IconButton(
+                        onClick = {
+                            if (uiState.clientPublicKey.isNotBlank()) {
+                                clipboard.setText(AnnotatedString(uiState.clientPublicKey))
+                                copiedKey = true
+                            }
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ContentCopy,
+                            contentDescription = "Copy WireGuard public key",
+                            tint = TurboColors.CyanGlow,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                Text(
+                    text = uiState.clientPublicKey.ifBlank { "Generating..." },
+                    color = TurboColors.CyanGlow,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+                Text(
+                    text = if (copiedKey) "Public key copied! Authorize on your VPS with: wg set wg0 peer <key> allowed-ips 10.66.66.2/32" else "Share only this public key with your WireGuard server or node agent.",
+                    color = if (copiedKey) TurboColors.EmeraldActive else TurboColors.TextSecondary,
+                    fontSize = 11.sp
+                )
+            }
+        }
     }
+}
+
+@Composable
+private fun ConfigureBackendUrlDialog(
+    initialUrl: String,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit
+) {
+    var urlInput by remember { mutableStateOf(initialUrl) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = TurboColors.CardSurface,
+        titleContentColor = TurboColors.TextPrimary,
+        textContentColor = TurboColors.TextSecondary,
+        title = { Text("Configure Control Plane URL", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Enter the public HTTPS base URL serving GET /api/servers and POST /api/v1/peer (for example https://vpn.example.com).",
+                    fontSize = 12.sp
+                )
+                OutlinedTextField(
+                    value = urlInput,
+                    onValueChange = { urlInput = it },
+                    singleLine = true,
+                    label = { Text("HTTPS Base URL") },
+                    placeholder = { Text("https://vpn.yourdomain.com") },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = TurboColors.TextPrimary,
+                        unfocusedTextColor = TurboColors.TextPrimary,
+                        focusedBorderColor = TurboColors.CyanGlow,
+                        unfocusedBorderColor = TurboColors.CardBorder
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(urlInput) }) {
+                Text("Save", color = TurboColors.EmeraldActive, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            Row {
+                if (initialUrl.isNotBlank()) {
+                    TextButton(onClick = { onSave("") }) {
+                        Text("Clear", color = TurboColors.AmberWarn)
+                    }
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("Cancel", color = TurboColors.TextSecondary)
+                }
+            }
+        }
+    )
+}
+
+@Composable
+private fun AddManualWireGuardNodeDialog(
+    clientPublicKey: String,
+    onDismiss: () -> Unit,
+    onSave: (String, String, Int, String, String, String, String?) -> Unit
+) {
+    var label by remember { mutableStateOf("") }
+    var endpointIp by remember { mutableStateOf("") }
+    var portStr by remember { mutableStateOf("51820") }
+    var serverPubKey by remember { mutableStateOf("") }
+    var clientAddress by remember { mutableStateOf("10.66.66.2/32") }
+    var dns by remember { mutableStateOf("1.1.1.1") }
+    var agentUrl by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = TurboColors.CardSurface,
+        titleContentColor = TurboColors.TextPrimary,
+        textContentColor = TurboColors.TextSecondary,
+        title = { Text("Add WireGuard Server", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Device Public Key: ${clientPublicKey.take(18)}...",
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = TurboColors.CyanGlow
+                )
+                OutlinedTextField(
+                    value = label,
+                    onValueChange = { label = it },
+                    singleLine = true,
+                    label = { Text("Node Name (e.g. Frankfurt VPS)") },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = TurboColors.TextPrimary,
+                        unfocusedTextColor = TurboColors.TextPrimary
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = endpointIp,
+                    onValueChange = { endpointIp = it },
+                    singleLine = true,
+                    label = { Text("Server Public IP or Hostname") },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = TurboColors.TextPrimary,
+                        unfocusedTextColor = TurboColors.TextPrimary
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = portStr,
+                    onValueChange = { portStr = it },
+                    singleLine = true,
+                    label = { Text("WireGuard UDP Port (default 51820)") },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = TurboColors.TextPrimary,
+                        unfocusedTextColor = TurboColors.TextPrimary
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = serverPubKey,
+                    onValueChange = { serverPubKey = it },
+                    singleLine = true,
+                    label = { Text("Server WireGuard Public Key (44 chars)") },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = TurboColors.TextPrimary,
+                        unfocusedTextColor = TurboColors.TextPrimary
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = clientAddress,
+                    onValueChange = { clientAddress = it },
+                    singleLine = true,
+                    label = { Text("Client Tunnel IP CIDR") },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = TurboColors.TextPrimary,
+                        unfocusedTextColor = TurboColors.TextPrimary
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = dns,
+                    onValueChange = { dns = it },
+                    singleLine = true,
+                    label = { Text("Tunnel DNS") },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = TurboColors.TextPrimary,
+                        unfocusedTextColor = TurboColors.TextPrimary
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = agentUrl,
+                    onValueChange = { agentUrl = it },
+                    singleLine = true,
+                    label = { Text("Optional Node Agent HTTPS URL") },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = TurboColors.TextPrimary,
+                        unfocusedTextColor = TurboColors.TextPrimary
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val port = portStr.trim().toIntOrNull() ?: 51820
+                    onSave(label, endpointIp, port, serverPubKey, clientAddress, dns, agentUrl.ifBlank { null })
+                }
+            ) {
+                Text("Save Node", color = TurboColors.EmeraldActive, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = TurboColors.TextSecondary)
+            }
+        }
+    )
 }
 
 @Composable

@@ -29,6 +29,24 @@ interface GlobalVpnNode {
   latitude: number;
   longitude: number;
   capacityScore: number;
+  agentUrl?: string;
+  agentToken?: string;
+  isOperational?: boolean;
+}
+
+const REGISTERED_NODES = new Map<string, Omit<GlobalVpnNode, 'capacityScore'>>();
+
+if (process.env.VPN_NODES_JSON) {
+  try {
+    const parsed = JSON.parse(process.env.VPN_NODES_JSON) as Array<Omit<GlobalVpnNode, 'capacityScore'>>;
+    for (const node of parsed) {
+      if (node.serverId && node.endpointIp && node.publicKey) {
+        REGISTERED_NODES.set(node.serverId, { ...node, isOperational: true });
+      }
+    }
+  } catch (err) {
+    console.warn('Invalid VPN_NODES_JSON:', err);
+  }
 }
 
 /**
@@ -296,23 +314,118 @@ async function startServer() {
     });
   });
 
+  // Register a real VPS WireGuard node deployed via deploy-vpn-node.sh
+  app.post('/api/nodes/register', (req, res) => {
+    const adminToken = process.env.CONTROL_PLANE_ADMIN_TOKEN;
+    if (adminToken && req.headers.authorization !== `Bearer ${adminToken}`) {
+      return res.status(401).json({ error: 'Unauthorized control-plane registration' });
+    }
+    const body = req.body as Partial<GlobalVpnNode>;
+    if (!body.serverId || !body.endpointIp || !body.publicKey) {
+      return res.status(400).json({ error: 'serverId, endpointIp, and publicKey are required' });
+    }
+    const node: Omit<GlobalVpnNode, 'capacityScore'> = {
+      serverId: String(body.serverId),
+      countryCode: String(body.countryCode ?? 'UN'),
+      countryName: String(body.countryName ?? 'Unknown'),
+      city: String(body.city ?? 'Edge'),
+      nodeTag: String(body.nodeTag ?? '#WG-01'),
+      endpointIp: String(body.endpointIp),
+      probeHost: String(body.probeHost ?? body.endpointIp),
+      probePort: Number(body.probePort ?? 8443),
+      port: Number(body.port ?? 51820),
+      publicKey: String(body.publicKey),
+      allowedIPs: String(body.allowedIPs ?? '0.0.0.0/0, ::/0'),
+      dns: String(body.dns ?? '1.1.1.1'),
+      latitude: Number(body.latitude ?? 0),
+      longitude: Number(body.longitude ?? 0),
+      agentUrl: body.agentUrl ? String(body.agentUrl) : undefined,
+      agentToken: body.agentToken ? String(body.agentToken) : undefined,
+      isOperational: true,
+    };
+    REGISTERED_NODES.set(node.serverId, node);
+    return res.json({ status: 'registered', serverId: node.serverId });
+  });
+
+  // Provision client WireGuard public key onto a registered node's wg0 interface
+  app.post('/api/v1/peer', async (req, res) => {
+    const { serverId, client_public_key } = req.body as {
+      serverId?: string;
+      client_public_key?: string;
+    };
+    if (!serverId || !client_public_key || client_public_key.trim().length !== 44) {
+      return res.status(400).json({ error: 'Valid serverId and 44-char client_public_key required' });
+    }
+    const node = REGISTERED_NODES.get(serverId);
+    if (!node || !node.agentUrl) {
+      return res.status(404).json({
+        error: `Node '${serverId}' has no live WireGuard peer-provisioning agent registered.`,
+      });
+    }
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (node.agentToken) {
+        headers.Authorization = `Bearer ${node.agentToken}`;
+      }
+      const agentRes = await fetch(`${node.agentUrl.replace(/\/$/, '')}/api/v1/peer`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ client_public_key: client_public_key.trim() }),
+        signal: AbortSignal.timeout(5000),
+      });
+      const payload = await agentRes.json();
+      return res.status(agentRes.status).json(payload);
+    } catch (err) {
+      return res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to reach WireGuard node agent',
+      });
+    }
+  });
+
   // Live Server List + Concurrent TCP Handshake Probing (Smart-Connect Scoring)
   app.get('/api/servers', async (_req, res) => {
     const baseLoad = computeHostCapacityScore();
+    const sourceList =
+      REGISTERED_NODES.size > 0
+        ? Array.from(REGISTERED_NODES.values())
+        : GLOBAL_NODES.map((n) => ({ ...n, isOperational: false }));
 
     const probed = await Promise.all(
-      GLOBAL_NODES.map(async (node, idx) => {
+      sourceList.map(async (node, idx) => {
         const latencyMs = await measureTcpHandshakeMs(node.probeHost, node.probePort, 1500);
-        // Derive deterministic node load bounded from live runtime + interface offset
-        const nodeLoad = Math.min(92, Math.max(8, baseLoad + ((idx * 7) % 23)));
+        let nodeLoad = Math.min(92, Math.max(8, baseLoad + ((idx * 7) % 23)));
+        let healthy = Boolean(node.isOperational);
+
+        if (node.agentUrl) {
+          try {
+            const healthRes = await fetch(`${node.agentUrl.replace(/\/$/, '')}/api/v1/health`, {
+              signal: AbortSignal.timeout(2000),
+            });
+            if (healthRes.ok) {
+              const healthData = (await healthRes.json()) as { load_percent?: number };
+              if (typeof healthData.load_percent === 'number') {
+                nodeLoad = healthData.load_percent;
+              }
+              healthy = true;
+            } else {
+              healthy = false;
+            }
+          } catch {
+            healthy = false;
+          }
+        }
+
         const compositeScore =
           latencyMs !== null ? Number((latencyMs * 0.7 + nodeLoad * 0.3).toFixed(2)) : Number.MAX_SAFE_INTEGER;
 
+        // Strip agentToken from public response
+        const { agentToken: _secret, ...publicNode } = node;
         return {
-          ...node,
+          ...publicNode,
           capacityScore: nodeLoad,
           measuredLatencyMs: latencyMs,
           compositeScore,
+          isOperational: healthy,
         };
       })
     );
@@ -321,6 +434,7 @@ async function startServer() {
     res.json({
       updatedAt: new Date().toISOString(),
       algorithm: '(Latency_ms * 0.7) + (Server_Load_% * 0.3)',
+      registeredCount: REGISTERED_NODES.size,
       servers: probed,
     });
   });

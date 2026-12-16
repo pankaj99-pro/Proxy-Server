@@ -32,7 +32,8 @@ android {
             }
         }
 
-        buildConfigField("String", "CONTROL_PLANE_BASE_URL", "\"https://api.turbovpn-nodes.internal/\"")
+        val controlPlaneUrl = (project.findProperty("CONTROL_PLANE_URL") as String?)?.trim().orEmpty()
+        buildConfigField("String", "CONTROL_PLANE_BASE_URL", "\"$controlPlaneUrl\"")
         buildConfigField("String", "IP_TELEMETRY_URL", "\"https://ipapi.co/json/\"")
     }
 

@@ -47,8 +47,13 @@ object NetworkModule {
     @Singleton
     fun provideVpnApiService(okHttpClient: OkHttpClient, json: Json): VpnApiService {
         val contentType = "application/json".toMediaType()
+        val initialBase = BuildConfig.CONTROL_PLANE_BASE_URL
+            .trim()
+            .takeIf { it.startsWith("https://") || it.startsWith("http://") }
+            ?.let { if (it.endsWith("/")) it else "$it/" }
+            ?: "https://localhost/"
         return Retrofit.Builder()
-            .baseUrl(BuildConfig.CONTROL_PLANE_BASE_URL)
+            .baseUrl(initialBase)
             .client(okHttpClient)
             .addConverterFactory(json.asConverterFactory(contentType))
             .build()

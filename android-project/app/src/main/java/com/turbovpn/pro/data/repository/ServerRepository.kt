@@ -1,5 +1,6 @@
 package com.turbovpn.pro.data.repository
 
+import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
 import com.turbovpn.pro.BuildConfig
@@ -26,9 +27,9 @@ import javax.inject.Singleton
 import javax.net.ssl.SSLHandshakeException
 
 /**
- * Fetches dynamic global WireGuard nodes from a configurable HTTPS Control Plane
- * and/or user-configured manual WireGuard nodes, probes live TCP latency, and
- * provisions client Curve25519 public keys onto node agents.
+ * Fetches dynamic global WireGuard nodes from a configurable HTTPS Control Plane,
+ * local ADB/Emulator bridge fallbacks, or user-configured manual / .conf WireGuard nodes,
+ * probes live TCP latency, and provisions client Curve25519 public keys onto node agents.
  */
 @Singleton
 class ServerRepository @Inject constructor(
@@ -42,6 +43,21 @@ class ServerRepository @Inject constructor(
         private const val TAG = "ServerRepository"
         private const val KEY_CONTROL_PLANE_URL = "control_plane_url"
         private const val KEY_MANUAL_NODES_JSON = "manual_wireguard_nodes_json"
+        private const val SERVICE_PREFS = "turbovpn_service_state"
+        private const val KEY_WG_PRIVATE = "wg_client_private_key"
+        val DEFAULT_LOCAL_FALLBACK_URLS = listOf(
+            "http://127.0.0.1:3000",
+            "http://10.0.2.2:3000"
+        )
+    }
+
+    internal var fallbackDiscoveryUrls: List<String> = DEFAULT_LOCAL_FALLBACK_URLS
+    internal var defaultControlPlaneOverride: String? = null
+
+    private fun configuredDefaultUrl(): String {
+        val override = defaultControlPlaneOverride
+        val raw = if (override != null) override else BuildConfig.CONTROL_PLANE_BASE_URL
+        return raw.trim().trimEnd('/')
     }
 
     fun getControlPlaneUrl(): String {
@@ -49,7 +65,7 @@ class ServerRepository @Inject constructor(
         if (!stored.isNullOrEmpty()) {
             return stored.trimEnd('/')
         }
-        return BuildConfig.CONTROL_PLANE_BASE_URL.trim().trimEnd('/')
+        return configuredDefaultUrl()
     }
 
     fun setControlPlaneUrl(rawUrl: String): Result<String> {
@@ -64,12 +80,12 @@ class ServerRepository @Inject constructor(
         } else {
             "https://$trimmed"
         }
-        if (normalized.startsWith("http://") &&
-            !normalized.startsWith("http://127.0.0.1") &&
-            !normalized.startsWith("http://localhost")
-        ) {
+        val isLocalLoopback = normalized.startsWith("http://127.0.0.1") ||
+            normalized.startsWith("http://localhost") ||
+            normalized.startsWith("http://10.0.2.2")
+        if (normalized.startsWith("http://") && !isLocalLoopback) {
             return Result.failure(
-                IllegalArgumentException("Control Plane URL must use HTTPS (Android blocks cleartext HTTP).")
+                IllegalArgumentException("Control Plane URL must use HTTPS (cleartext HTTP is only allowed for localhost/127.0.0.1/10.0.2.2).")
             )
         }
         prefs.edit().putString(KEY_CONTROL_PLANE_URL, normalized).apply()
@@ -144,6 +160,78 @@ class ServerRepository @Inject constructor(
         return Result.success(node)
     }
 
+    fun importWireGuardConfig(
+        rawConfig: String,
+        label: String? = null,
+        context: Context? = null
+    ): Result<VpnServer> {
+        var section = ""
+        var clientPrivateKey = ""
+        var clientAddress = "10.66.66.2/32"
+        var dns = "1.1.1.1"
+        var serverPublicKey = ""
+        var endpointRaw = ""
+        var allowedIps = "0.0.0.0/0, ::/0"
+
+        for (rawLine in rawConfig.lines()) {
+            val line = rawLine.substringBefore('#').trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("[") && line.endsWith("]")) {
+                section = line.lowercase()
+                continue
+            }
+            val eqIndex = line.indexOf('=')
+            if (eqIndex <= 0) continue
+            val key = line.substring(0, eqIndex).trim().lowercase()
+            val value = line.substring(eqIndex + 1).trim()
+            when (section) {
+                "[interface]" -> when (key) {
+                    "privatekey" -> clientPrivateKey = value
+                    "address" -> clientAddress = value.split(',').firstOrNull()?.trim().orEmpty().ifEmpty { "10.66.66.2/32" }
+                    "dns" -> dns = value
+                }
+                "[peer]" -> when (key) {
+                    "publickey" -> serverPublicKey = value
+                    "endpoint" -> endpointRaw = value
+                    "allowedips" -> allowedIps = value.ifEmpty { "0.0.0.0/0, ::/0" }
+                }
+            }
+        }
+
+        if (endpointRaw.isEmpty() || !endpointRaw.contains(':')) {
+            return Result.failure(IllegalArgumentException("WireGuard config missing valid [Peer] Endpoint (host:port)."))
+        }
+        val lastColon = endpointRaw.lastIndexOf(':')
+        val host = endpointRaw.substring(0, lastColon).trim().removePrefix("[").removeSuffix("]")
+        val port = endpointRaw.substring(lastColon + 1).trim().toIntOrNull()
+            ?: return Result.failure(IllegalArgumentException("WireGuard config has invalid Endpoint port."))
+
+        if (clientPrivateKey.isNotEmpty()) {
+            if (clientPrivateKey.length != 44) {
+                return Result.failure(IllegalArgumentException("WireGuard config [Interface] PrivateKey must be 44 characters."))
+            }
+            context?.getSharedPreferences(SERVICE_PREFS, Context.MODE_PRIVATE)
+                ?.edit()
+                ?.putString(KEY_WG_PRIVATE, clientPrivateKey)
+                ?.apply()
+        }
+
+        return addManualNode(
+            label = label?.trim()?.takeIf { it.isNotEmpty() } ?: host,
+            endpointIp = host,
+            port = port,
+            serverPublicKey = serverPublicKey,
+            clientAddress = clientAddress,
+            dns = dns,
+            agentUrl = null
+        ).map { saved ->
+            val withAllowed = saved.copy(allowedIPs = allowedIps)
+            val updated = getManualNodes().filterNot { it.serverId == withAllowed.serverId } + withAllowed
+            prefs.edit().putString(KEY_MANUAL_NODES_JSON, json.encodeToString(updated)).apply()
+            withAllowed
+        }
+    }
+
     fun removeManualNode(serverId: String) {
         val updated = getManualNodes().filterNot { it.serverId == serverId }
         prefs.edit().putString(KEY_MANUAL_NODES_JSON, json.encodeToString(updated)).apply()
@@ -189,71 +277,92 @@ class ServerRepository @Inject constructor(
         }
     }
 
+    private fun buildDiscoveryCandidates(): List<String> {
+        val customSaved = prefs.getString(KEY_CONTROL_PLANE_URL, null)?.trim()?.trimEnd('/')
+        if (!customSaved.isNullOrEmpty()) {
+            return listOf(customSaved)
+        }
+        val candidates = mutableListOf<String>()
+        val builtInDefault = configuredDefaultUrl()
+        if (builtInDefault.isNotEmpty()) {
+            candidates.add(builtInDefault)
+        }
+        for (fallback in fallbackDiscoveryUrls) {
+            val normalized = fallback.trim().trimEnd('/')
+            if (normalized.isNotEmpty() && !candidates.contains(normalized)) {
+                candidates.add(normalized)
+            }
+        }
+        return candidates
+    }
+
     suspend fun fetchAndProbeServers(): Result<List<VpnServer>> = withContext(Dispatchers.IO) {
         val manualNodes = getManualNodes()
-        val baseUrl = getControlPlaneUrl()
+        val candidates = buildDiscoveryCandidates()
 
-        if (baseUrl.isBlank()) {
+        if (candidates.isEmpty()) {
             if (manualNodes.isNotEmpty()) {
                 Log.i(TAG, "No Control Plane URL configured; probing ${manualNodes.size} manual node(s)")
                 return@withContext Result.success(probeAllServersConcurrently(manualNodes))
             }
-            val msg = "No Control Plane URL or WireGuard node configured. Open Servers -> Configure Server to connect your backend or add a WireGuard node."
+            val msg = "No server detected: no Control Plane URL or WireGuard node configured. Open Servers -> Add WireGuard Node or Configure URL."
             Log.w(TAG, msg)
             return@withContext Result.failure(IllegalStateException(msg))
         }
 
-        val requestUrl = "$baseUrl/api/servers"
-        Log.i(TAG, "Fetching VPN servers from $requestUrl")
+        val attemptErrors = mutableListOf<String>()
+        for (baseUrl in candidates) {
+            val requestUrl = "$baseUrl/api/servers"
+            Log.i(TAG, "Probing server directory: $requestUrl")
+            try {
+                val response = apiService.fetchServers(requestUrl)
+                Log.i(TAG, "GET $requestUrl -> HTTP ${response.code()}")
 
-        try {
-            val response = apiService.fetchServers(requestUrl)
-            Log.i(TAG, "GET $requestUrl -> HTTP ${response.code()}")
-
-            if (!response.isSuccessful) {
-                val errBody = response.errorBody()?.string()?.take(200).orEmpty()
-                val errMsg = when (response.code()) {
-                    302, 401, 403 -> "Backend URL rejected unauthenticated access (HTTP ${response.code()}). Ensure your API endpoint is publicly reachable without browser login."
-                    404 -> "Endpoint /api/servers not found (HTTP 404) at $baseUrl."
-                    else -> "Server API error HTTP ${response.code()}: ${errBody.ifBlank { response.message() }}"
+                if (!response.isSuccessful) {
+                    val errBody = response.errorBody()?.string()?.take(120).orEmpty()
+                    val reason = when (response.code()) {
+                        302, 401, 403 -> "$baseUrl auth/login required (HTTP ${response.code()})"
+                        404 -> "$baseUrl /api/servers not found (HTTP 404)"
+                        else -> "$baseUrl HTTP ${response.code()} ${errBody.ifBlank { response.message() }}".trim()
+                    }
+                    Log.w(TAG, reason)
+                    attemptErrors.add(reason)
+                    continue
                 }
-                Log.e(TAG, errMsg)
-                return@withContext if (manualNodes.isNotEmpty()) {
-                    Log.w(TAG, "Returning ${manualNodes.size} manual node(s) after remote fetch error")
-                    Result.success(probeAllServersConcurrently(manualNodes))
-                } else {
-                    Result.failure(IllegalStateException(errMsg))
+
+                val remoteServers = response.body()?.servers.orEmpty()
+                if (remoteServers.isEmpty()) {
+                    val reason = "$baseUrl returned 0 servers"
+                    Log.w(TAG, reason)
+                    attemptErrors.add(reason)
+                    continue
                 }
-            }
 
-            val remoteServers = response.body()?.servers.orEmpty()
-            Log.i(TAG, "Parsed ${remoteServers.size} remote server(s) from $requestUrl")
-
-            val combined = (manualNodes + remoteServers).distinctBy { it.serverId }
-            if (combined.isEmpty()) {
-                val emptyMsg = "Server directory at $baseUrl returned 0 nodes."
-                Log.w(TAG, emptyMsg)
-                return@withContext Result.failure(IllegalStateException(emptyMsg))
-            }
-
-            Result.success(probeAllServersConcurrently(combined))
-        } catch (ex: Exception) {
-            val friendly = when (ex) {
-                is UnknownHostException -> "Cannot resolve server host '$baseUrl'. Check DNS, internet connection, or Control Plane URL."
-                is SSLHandshakeException -> "TLS/SSL handshake failed for '$baseUrl'. Ensure valid HTTPS certificate."
-                is ConnectException -> "Connection refused by '$baseUrl'."
-                is SocketTimeoutException -> "Timed out connecting to '$baseUrl'."
-                is SerializationException -> "Invalid server list JSON from '$baseUrl': ${ex.message}"
-                else -> "Failed to load servers from '$baseUrl': ${ex.message ?: ex.javaClass.simpleName}"
-            }
-            Log.e(TAG, friendly, ex)
-            if (manualNodes.isNotEmpty()) {
-                Log.w(TAG, "Returning ${manualNodes.size} manual node(s) while remote backend is unreachable")
-                Result.success(probeAllServersConcurrently(manualNodes))
-            } else {
-                Result.failure(IllegalStateException(friendly, ex))
+                Log.i(TAG, "Detected ${remoteServers.size} server(s) from $requestUrl")
+                val combined = (manualNodes + remoteServers).distinctBy { it.serverId }
+                return@withContext Result.success(probeAllServersConcurrently(combined))
+            } catch (ex: Exception) {
+                val reason = when (ex) {
+                    is UnknownHostException -> "$baseUrl DNS resolution failed"
+                    is SSLHandshakeException -> "$baseUrl TLS handshake failed"
+                    is ConnectException -> "$baseUrl connection refused"
+                    is SocketTimeoutException -> "$baseUrl timed out"
+                    is SerializationException -> "$baseUrl invalid JSON (${ex.message})"
+                    else -> "$baseUrl error (${ex.message ?: ex.javaClass.simpleName})"
+                }
+                Log.w(TAG, reason)
+                attemptErrors.add(reason)
             }
         }
+
+        if (manualNodes.isNotEmpty()) {
+            Log.w(TAG, "Remote discovery failed (${attemptErrors.joinToString()}); using ${manualNodes.size} manual node(s)")
+            return@withContext Result.success(probeAllServersConcurrently(manualNodes))
+        }
+
+        val finalError = "No server detected. Tried: ${attemptErrors.joinToString("; ")}. Configure a reachable HTTPS Control Plane URL, run 'adb reverse tcp:3000 tcp:3000', or add/import a WireGuard node."
+        Log.e(TAG, finalError)
+        Result.failure(IllegalStateException(finalError))
     }
 
     suspend fun probeAllServersConcurrently(servers: List<VpnServer>): List<VpnServer> = coroutineScope {

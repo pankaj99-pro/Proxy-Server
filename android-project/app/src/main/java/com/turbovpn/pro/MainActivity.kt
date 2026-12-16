@@ -82,6 +82,7 @@ class MainActivity : ComponentActivity() {
                     onDismissError = viewModel::clearError,
                     onSaveControlPlaneUrl = viewModel::saveControlPlaneUrl,
                     onAddManualNode = viewModel::addManualWireGuardNode,
+                    onImportWireGuardConfig = viewModel::importWireGuardConfig,
                     onDeleteManualNode = viewModel::deleteManualNode
                 )
             }

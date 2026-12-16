@@ -118,6 +118,7 @@ fun VpnProRootScreen(
     onDismissError: () -> Unit,
     onSaveControlPlaneUrl: (String) -> Unit,
     onAddManualNode: (String, String, Int, String, String, String, String?) -> Unit,
+    onImportWireGuardConfig: (String, String?) -> Unit,
     onDeleteManualNode: (String) -> Unit
 ) {
     var selectedTabIndex by remember { mutableIntStateOf(0) }
@@ -215,6 +216,10 @@ fun VpnProRootScreen(
             onDismiss = { showAddNodeDialog = false },
             onSave = { label, ip, port, pubKey, clientAddr, dns, agentUrl ->
                 onAddManualNode(label, ip, port, pubKey, clientAddr, dns, agentUrl)
+                showAddNodeDialog = false
+            },
+            onImportConf = { rawConf, label ->
+                onImportWireGuardConfig(rawConf, label)
                 showAddNodeDialog = false
             }
         )
@@ -1613,8 +1618,11 @@ private fun ConfigureBackendUrlDialog(
 private fun AddManualWireGuardNodeDialog(
     clientPublicKey: String,
     onDismiss: () -> Unit,
-    onSave: (String, String, Int, String, String, String, String?) -> Unit
+    onSave: (String, String, Int, String, String, String, String?) -> Unit,
+    onImportConf: (String, String?) -> Unit
 ) {
+    var pasteConfMode by remember { mutableStateOf(false) }
+    var confText by remember { mutableStateOf("") }
     var label by remember { mutableStateOf("") }
     var endpointIp by remember { mutableStateOf("") }
     var portStr by remember { mutableStateOf("51820") }
@@ -1634,12 +1642,42 @@ private fun AddManualWireGuardNodeDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { pasteConfMode = false },
+                        border = BorderStroke(
+                            1.dp,
+                            if (!pasteConfMode) TurboColors.EmeraldActive else TurboColors.CardBorder
+                        )
+                    ) {
+                        Text(
+                            "Manual Fields",
+                            fontSize = 11.sp,
+                            color = if (!pasteConfMode) TurboColors.EmeraldActive else TurboColors.TextSecondary
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { pasteConfMode = true },
+                        border = BorderStroke(
+                            1.dp,
+                            if (pasteConfMode) TurboColors.CyanGlow else TurboColors.CardBorder
+                        )
+                    ) {
+                        Text(
+                            "Paste .conf",
+                            fontSize = 11.sp,
+                            color = if (pasteConfMode) TurboColors.CyanGlow else TurboColors.TextSecondary
+                        )
+                    }
+                }
+
                 Text(
                     text = "Device Public Key: ${clientPublicKey.take(18)}...",
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
                     color = TurboColors.CyanGlow
                 )
+
                 OutlinedTextField(
                     value = label,
                     onValueChange = { label = it },
@@ -1651,82 +1689,106 @@ private fun AddManualWireGuardNodeDialog(
                     ),
                     modifier = Modifier.fillMaxWidth()
                 )
-                OutlinedTextField(
-                    value = endpointIp,
-                    onValueChange = { endpointIp = it },
-                    singleLine = true,
-                    label = { Text("Server Public IP or Hostname") },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = TurboColors.TextPrimary,
-                        unfocusedTextColor = TurboColors.TextPrimary
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = portStr,
-                    onValueChange = { portStr = it },
-                    singleLine = true,
-                    label = { Text("WireGuard UDP Port (default 51820)") },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = TurboColors.TextPrimary,
-                        unfocusedTextColor = TurboColors.TextPrimary
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = serverPubKey,
-                    onValueChange = { serverPubKey = it },
-                    singleLine = true,
-                    label = { Text("Server WireGuard Public Key (44 chars)") },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = TurboColors.TextPrimary,
-                        unfocusedTextColor = TurboColors.TextPrimary
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = clientAddress,
-                    onValueChange = { clientAddress = it },
-                    singleLine = true,
-                    label = { Text("Client Tunnel IP CIDR") },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = TurboColors.TextPrimary,
-                        unfocusedTextColor = TurboColors.TextPrimary
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = dns,
-                    onValueChange = { dns = it },
-                    singleLine = true,
-                    label = { Text("Tunnel DNS") },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = TurboColors.TextPrimary,
-                        unfocusedTextColor = TurboColors.TextPrimary
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = agentUrl,
-                    onValueChange = { agentUrl = it },
-                    singleLine = true,
-                    label = { Text("Optional Node Agent HTTPS URL") },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = TurboColors.TextPrimary,
-                        unfocusedTextColor = TurboColors.TextPrimary
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                )
+
+                if (pasteConfMode) {
+                    OutlinedTextField(
+                        value = confText,
+                        onValueChange = { confText = it },
+                        minLines = 6,
+                        maxLines = 10,
+                        label = { Text("Paste [Interface] & [Peer] .conf") },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = TurboColors.TextPrimary,
+                            unfocusedTextColor = TurboColors.TextPrimary
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    OutlinedTextField(
+                        value = endpointIp,
+                        onValueChange = { endpointIp = it },
+                        singleLine = true,
+                        label = { Text("Server Public IP or Hostname") },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = TurboColors.TextPrimary,
+                            unfocusedTextColor = TurboColors.TextPrimary
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = portStr,
+                        onValueChange = { portStr = it },
+                        singleLine = true,
+                        label = { Text("WireGuard UDP Port (default 51820)") },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = TurboColors.TextPrimary,
+                            unfocusedTextColor = TurboColors.TextPrimary
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = serverPubKey,
+                        onValueChange = { serverPubKey = it },
+                        singleLine = true,
+                        label = { Text("Server WireGuard Public Key (44 chars)") },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = TurboColors.TextPrimary,
+                            unfocusedTextColor = TurboColors.TextPrimary
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = clientAddress,
+                        onValueChange = { clientAddress = it },
+                        singleLine = true,
+                        label = { Text("Client Tunnel IP CIDR") },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = TurboColors.TextPrimary,
+                            unfocusedTextColor = TurboColors.TextPrimary
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = dns,
+                        onValueChange = { dns = it },
+                        singleLine = true,
+                        label = { Text("Tunnel DNS") },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = TurboColors.TextPrimary,
+                            unfocusedTextColor = TurboColors.TextPrimary
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = agentUrl,
+                        onValueChange = { agentUrl = it },
+                        singleLine = true,
+                        label = { Text("Optional Node Agent HTTPS URL") },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = TurboColors.TextPrimary,
+                            unfocusedTextColor = TurboColors.TextPrimary
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
         },
         confirmButton = {
             TextButton(
                 onClick = {
-                    val port = portStr.trim().toIntOrNull() ?: 51820
-                    onSave(label, endpointIp, port, serverPubKey, clientAddress, dns, agentUrl.ifBlank { null })
+                    if (pasteConfMode) {
+                        onImportConf(confText, label.ifBlank { null })
+                    } else {
+                        val port = portStr.trim().toIntOrNull() ?: 51820
+                        onSave(label, endpointIp, port, serverPubKey, clientAddress, dns, agentUrl.ifBlank { null })
+                    }
                 }
             ) {
-                Text("Save Node", color = TurboColors.EmeraldActive, fontWeight = FontWeight.Bold)
+                Text(
+                    if (pasteConfMode) "Import .conf" else "Save Node",
+                    color = TurboColors.EmeraldActive,
+                    fontWeight = FontWeight.Bold
+                )
             }
         },
         dismissButton = {

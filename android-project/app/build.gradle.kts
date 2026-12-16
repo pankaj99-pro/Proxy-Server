@@ -32,7 +32,9 @@ android {
             }
         }
 
-        val controlPlaneUrl = (project.findProperty("CONTROL_PLANE_URL") as String?)?.trim().orEmpty()
+        val controlPlaneUrl = (project.findProperty("CONTROL_PLANE_URL") as String?)?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: "https://ais-pre-xvtuawlbtyirxplrblq54f-1006269457823.asia-northeast1.run.app"
         buildConfigField("String", "CONTROL_PLANE_BASE_URL", "\"$controlPlaneUrl\"")
         buildConfigField("String", "IP_TELEMETRY_URL", "\"https://ipapi.co/json/\"")
     }
@@ -78,6 +80,10 @@ android {
         jniLibs {
             useLegacyPackaging = true
         }
+    }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
     }
 }
 
@@ -127,5 +133,6 @@ dependencies {
     // Unit & UI Testing
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

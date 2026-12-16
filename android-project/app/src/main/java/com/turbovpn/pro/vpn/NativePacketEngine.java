@@ -57,9 +57,9 @@ public final class NativePacketEngine {
                 vpnService.protect(socket);
             }
 
-            long startNs = SystemClock.elapsedRealtimeNanos();
+            long startNs = System.nanoTime();
             socket.connect(new InetSocketAddress(host, port), timeoutMs);
-            long elapsedNs = SystemClock.elapsedRealtimeNanos() - startNs;
+            long elapsedNs = System.nanoTime() - startNs;
 
             int rttMs = (int) Math.max(1L, elapsedNs / 1_000_000L);
             return rttMs;

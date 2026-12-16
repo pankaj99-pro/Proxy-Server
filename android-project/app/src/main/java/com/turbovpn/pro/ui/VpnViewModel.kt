@@ -192,6 +192,28 @@ class VpnViewModel @Inject constructor(
         }
     }
 
+    fun importWireGuardConfig(rawConfig: String, label: String?) {
+        serverRepository.importWireGuardConfig(
+            rawConfig = rawConfig,
+            label = label,
+            context = context
+        ).onSuccess { created ->
+            Log.i(TAG, "Imported WireGuard .conf node: ${created.serverId}")
+            _uiState.update {
+                it.copy(
+                    activeServer = created,
+                    autoFastestMode = false,
+                    clientPublicKey = vpnConnectionManager.getClientPublicKeyBase64(),
+                    errorBanner = null
+                )
+            }
+            refreshAndProbeServers()
+        }.onFailure { err ->
+            Log.w(TAG, "Failed importing WireGuard config: ${err.message}")
+            _uiState.update { it.copy(errorBanner = err.message ?: "Failed to import WireGuard config") }
+        }
+    }
+
     fun deleteManualNode(serverId: String) {
         serverRepository.removeManualNode(serverId)
         _uiState.update { state ->
